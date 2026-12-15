@@ -1,5 +1,16 @@
 {
   "idf.currentSetup": "C:\\esp\\v6.1.1\\esp-idf",
   "idf.port": "COM6",
-  "idf.flashType": "UART"
+  "idf.flashType": "UART",
+  "terminal.integrated.profiles.windows": {
+    "ESP-IDF": {
+      "path": "powershell.exe",
+      "args": [
+        "-NoExit",
+        "-ExecutionPolicy", "Bypass",
+        "-Command", ". C:\\Espressif\\tools\\Microsoft.v6.1.1.PowerShell_profile.ps1"
+      ],
+      "icon": "chip"
+    }
+  }
 }
