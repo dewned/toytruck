@@ -61,6 +61,8 @@ Setup: `py -3.13 -m venv .venv` then `.venv\Scripts\python.exe -m pip install -r
 - `tools/make_marker.py` → `tools/aruco_markers.pdf`: ArUco markers, DICT_4X4_50. ID 0 = truck, ID 1 = excavator. The truck's marker is on the cab, with the marker's top edge toward the front.
 - `tools/track.py`: live tracking window. Heading 0° = toward the image's right edge, 90° = toward its top.
 - `tools/calibrate.py`: measures each command's movement while keeping the truck inside the box. The results are in `tools/calib.csv`.
+- `tools/drive_to.py`: click a point in the camera window and the truck drives there. It turns on the spot until it faces the point, then drives with short pulses and corrects between them, reversing when the point is behind. It stops if the marker is lost or the board reports a problem. `--target x,y --headless` runs it without a window, for tests. In test drives it arrived within 13–24 px (1–2 cm) in 4–9 steps. The 70 ms and 100 ms pulses vary a lot (30–110 px), so the truck sometimes overshoots and comes back.
+
 Camera lessons:
 - Use exposure −8 (about 4 ms), set manually. Automatic exposure picks long exposures that blur the moving truck: 0 of 74 frames found against 71 of 74 at −8. A shorter exposure needs good room light.
 - The LifeCam takes about 20 frames to apply a new exposure, so discard the first 30 frames after opening it.
