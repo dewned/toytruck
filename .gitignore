@@ -10,3 +10,4 @@ managed_components/
 *.avi
 track_*.png
 __pycache__/
+tools/pulse_model.json

@@ -8,6 +8,8 @@ Control loop, one short pulse at a time (the truck turns on the spot):
      else -> drive forward (pulse sized from the distance)
      If the target is behind the truck, it reverses instead of turning round.
   4. back to 1
+Pulse lengths come from pulse_model.py, which learns from every pulse how far
+it really went (or how far it turned) and saves that to pulse_model.json.
 
 Safety: targets are clamped to the box area (limits from calibrate.py), every
 pulse is checked against the box before it is sent, and the truck is stopped
@@ -28,17 +30,15 @@ import serial
 
 import track
 from calibrate import X_MIN, X_MAX, Y_MIN, Y_MAX
+from pulse_model import PulseModel
 
-# Measured with calibrate.py (tools/calib.csv)
-TURN_RATE = {"left": 0.080, "right": 0.060}   # degrees per ms, long pulses
-FWD_PX = [(70, 30), (100, 60), (150, 120), (200, 200)]  # (pulse ms, typical travel px);
-                                              # 70 ms is a guess (not measured), the rest measured
 MAX_SPEED = 1.3        # px per ms: worst case for the box check (200 ms -> 240 px measured max)
 
 ARRIVE_PX = 25         # done when the marker centre is this close (~1.7 cm)
 ALIGN_DEG = 15         # turn first if the heading error is larger than this...
 ALIGN_FAR_DEG = 25     # ...or this, when the target is far (>200 px): small errors fix themselves
 REVERSE_DEG = 135      # target behind (error above this): reverse instead
+NEAR_PX = 150          # nearer than this: reverse whenever the target is behind the side line
 SETTLE_S = 0.45        # wait after a pulse ends: coasting + camera latency
 MAX_STEPS = 60
 
@@ -93,8 +93,9 @@ class Link:
 class Controller:
     """State machine, fed one frame at a time so the window stays live."""
 
-    def __init__(self, link, log=print):
-        self.link, self.log = link, log
+    def __init__(self, link, model, log=print):
+        self.link, self.model, self.log = link, model, log
+        self.last = None             # (cmd, ms, pose before) of the pulse in flight
         self.target = None
         self.state = "idle"          # idle | settle | measure | done
         self.until = 0.0
@@ -105,12 +106,14 @@ class Controller:
     def set_target(self, x, y):
         self.target = clamp_target(x, y)
         self.state, self.until, self.samples, self.steps = "settle", 0.0, [], 0
+        self.last = None
         self.status = f"target {self.target[0]:.0f},{self.target[1]:.0f}"
         self.log(self.status)
 
     def cancel(self, why="stopped"):
         self.link.stop()
         self.target, self.state, self.status = None, "idle", why
+        self.last = None
         self.log(why)
 
     def feed(self, pose_now):
@@ -135,7 +138,28 @@ class Controller:
         hs = sorted(h0 + wrap(p[2] - h0) for p in self.samples)
         self.step((xs[2], ys[2], hs[2] % 360))
 
+    def learn(self, p):
+        """Compare the pose after the last pulse with the pose before it."""
+        if self.last is None:
+            return
+        cmd, ms, (x0, y0, h0) = self.last
+        self.last = None
+        if cmd in ("fwd", "back"):
+            t = math.radians(h0)
+            along = (p[0] - x0) * math.cos(t) - (p[1] - y0) * math.sin(t)
+            got = along if cmd == "fwd" else -along
+            r = self.model.learn_drive(cmd, ms, got)
+            if r:
+                self.log(f"      learned {cmd} {ms} ms: expected {r[0]:.0f} px, got {got:.0f}, now {r[1]:.0f}")
+        else:
+            turned = wrap(p[2] - h0)
+            r = self.model.learn_turn(cmd, ms, turned)
+            if r:
+                self.log(f"      learned {cmd}: {abs(turned):.0f} deg in {ms} ms, "
+                         f"rate {r[0] * 1000:.0f} -> {r[1] * 1000:.0f} deg/s")
+
     def step(self, p):
+        self.learn(p)
         x, y, h = p
         tx, ty = self.target
         dist = math.hypot(tx - x, ty - y)
@@ -151,7 +175,11 @@ class Controller:
         bearing = math.degrees(math.atan2(-(ty - y), tx - x)) % 360
         err = wrap(bearing - h)
         direction = "fwd"
-        if abs(err) > REVERSE_DEG:            # target behind: reverse toward it
+        # target behind: reverse toward it. Near the target, take whichever of
+        # fwd/back needs the smaller turn: turning on the spot is slow and
+        # swings the marker (on the cab) around
+        reverse_deg = 90 if dist < NEAR_PX else REVERSE_DEG
+        if abs(err) > reverse_deg:
             direction, err = "back", wrap(err + 180)
 
         limit = ALIGN_FAR_DEG if dist > 200 else ALIGN_DEG
@@ -160,32 +188,33 @@ class Controller:
         miss = dist * math.sin(math.radians(abs(err)))
         if abs(err) > limit and miss > ARRIVE_PX * 0.8:
             cmd = "left" if err > 0 else "right"
-            ms = int(min(400, max(80, 0.8 * abs(err) / TURN_RATE[cmd])))
+            ms = self.model.turn_ms(cmd, err)
             what = f"turn {cmd} {ms} ms (error {err:+.0f} deg)"
         else:
             cmd = direction
-            ms = FWD_PX[0][0]
-            for pulse, travel in FWD_PX:
-                if travel <= dist * 0.9:
-                    ms = pulse
-            # box check along the heading
+            # the along-heading distance is what a straight pulse can cover
+            ahead = dist * math.cos(math.radians(err))
             sgn = 1 if cmd == "fwd" else -1
             t = math.radians(h)
-            while True:
-                reach = MAX_SPEED * ms
+            ms = None
+            for option in self.model.drive_options(cmd, ahead, ARRIVE_PX * 0.6):
+                reach = MAX_SPEED * option          # worst case, for the box check
                 ex, ey = x + sgn * reach * math.cos(t), y - sgn * reach * math.sin(t)
-                if inside(ex, ey) or ms <= 60:
+                if inside(ex, ey):
+                    ms = option
                     break
-                ms -= 20
-            if not inside(ex, ey):
-                # worst case could leave the box: only go if the target itself is
-                # nearer than that worst case would carry it
+            if ms is None:
+                # even the shortest pulse could, at worst, leave the box: only
+                # go if the target itself is that close (targets are inside)
                 if dist > 70:
                     self.cancel(f"no safe move toward the target from ({x:.0f},{y:.0f}): stopped")
                     return
-            what = f"{cmd} {ms} ms ({dist:.0f} px to go)"
+                ms = self.model.drive_options(cmd, 0, 0)[-1]
+            expect = self.model.travel[cmd][ms]
+            what = f"{cmd} {ms} ms ({dist:.0f} px to go, expect {expect:.0f})"
 
         self.link.send(cmd, ms)
+        self.last = (cmd, ms, p)
         self.status = what
         self.log(f"  step {self.steps:2d} at ({x:.0f},{y:.0f}) h {h:.0f}: {what}")
         self.state, self.until = "settle", time.time() + ms / 1000 + SETTLE_S
@@ -229,7 +258,9 @@ def main():
     cap = track.open_camera(0, 1280, 720, exposure=a.exposure)
     det = track.make_detector()
     link = Link(a.port)
-    ctl = Controller(link)
+    model = PulseModel.load()
+    print("pulse model at start:\n" + model.summary())
+    ctl = Controller(link, model)
     win = "drive_to (click = go, Space = stop, q = quit)"
     if not a.headless:
         cv2.namedWindow(win)
@@ -260,6 +291,8 @@ def main():
                 ctl.cancel()
     finally:
         link.close()
+        model.save()
+        print("pulse model saved:\n" + model.summary())
         cap.release()
         cv2.destroyAllWindows()
 
