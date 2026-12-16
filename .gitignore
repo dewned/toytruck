@@ -2,3 +2,11 @@
 build/
 sdkconfig.old
 managed_components/
+
+# Python environment for the camera tools
+.venv/
+
+# Camera recordings and snapshots
+*.avi
+track_*.png
+__pycache__/

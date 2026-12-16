@@ -7,7 +7,7 @@ ESP-IDF firmware that connects to two Bluetooth LE toys (HiGoGo app) and drives 
 
 ## Build / flash
 
-`export.ps1` in the IDF folder is broken on this machine. Activate ESP-IDF v6.1.1 in PowerShell with the EIM profile:
+`export.ps1` in the IDF folder is broken on this machine. In VS Code, open the **ESP-IDF** terminal profile (from the dropdown next to +): it loads the environment and works despite the execution policy. In a plain PowerShell window, run `Set-ExecutionPolicy -Scope Process Bypass`, then activate ESP-IDF v6.1.1 with the EIM profile:
 
 ```
 . C:\Espressif\tools\Microsoft.v6.1.1.PowerShell_profile.ps1
@@ -52,6 +52,23 @@ Frame: `5A 6B 02 00 04 02 b6 b7 b8 sum`, where sum = low byte of the sum of all 
 - `main/main.c` – the firmware (commands: fwd back left right bedup beddown demo dig rotleft rotright [ms], n, frame, meter, target, dc, reset, help)
 - `extras/relay_and_search_tools_main.c` – the research version, not compiled: BLE relay that sits between the phone app and the toy and logs the app's commands, plus frame sweeps. Swap it in as main.c if a new toy's commands need decoding.
 
-## Next goal
+## Camera control (PC side, `tools/`)
 
-Control the truck's path with a camera. The approach has not been decided yet: which camera, where image processing runs (ESP32 or PC), and how a PC would send commands. The console's line commands, such as `fwd 300`, can be driven by a PC program over COM6.
+Chosen approach: an overhead Microsoft LifeCam Studio on the PC, image processing in Python with OpenCV, and commands sent as console lines (`fwd 200`) over COM6. Open COM6 with DTR and RTS off so the ESP32 is not reset. COM6 and the camera can each be open in only one program at a time: close `idf.py monitor` and any open tracker window first.
+
+Setup: `py -3.13 -m venv .venv` then `.venv\Scripts\python.exe -m pip install -r tools\requirements.txt`.
+
+- `tools/make_marker.py` → `tools/aruco_markers.pdf`: ArUco markers, DICT_4X4_50. ID 0 = truck, ID 1 = excavator. The truck's marker is on the cab, with the marker's top edge toward the front.
+- `tools/track.py`: live tracking window. Heading 0° = toward the image's right edge, 90° = toward its top.
+- `tools/calibrate.py`: measures each command's movement while keeping the truck inside the box. The results are in `tools/calib.csv`.
+Camera lessons:
+- Use exposure −8 (about 4 ms), set manually. Automatic exposure picks long exposures that blur the moving truck: 0 of 74 frames found against 71 of 74 at −8. A shorter exposure needs good room light.
+- The LifeCam takes about 20 frames to apply a new exposure, so discard the first 30 frames after opening it.
+- The marker is small, about 27 px wide at 1280×720 from the current height. At full speed (about 14 px per frame), motion blur still loses it. Short pulses keep the speed low.
+- The truck now drives in a matte cardboard box. It is better than the glossy plastic lid (glare) or the carpet (dark). The box limits for the marker centre are set in pixels at the top of `calibrate.py`.
+
+Truck movement (measured, 2 runs each):
+- `left`/`right` turn on the spot (tank steering) and move the truck under 1 cm. 150/300/600 ms gives about +14/+23/+46° turning left and −10/−21/−33° turning right; right turns are slower.
+- 100 ms of `fwd`/`back` moves the truck 3–6 cm and 200 ms moves it 12–17 cm; acceleration and coasting make distance grow faster than time. Each forward pulse turns the truck about 2° left, and each back pulse about 2° right.
+- Forward or back combined with a turn bit (b7 = 05, 09, 06, 0A, sent as raw frames) drives slow, gentle curves.
+- The board currently runs the research firmware (`extras/`). It accepts the same `fwd`/`back`/`left`/`right [ms]` and `n` commands as `main/main.c`.
