@@ -1,8 +1,9 @@
-"""Drive the truck to a point: click in the camera window, the truck goes there.
+"""Drive the truck along a path: click points in the camera window, the truck
+drives through them in order.
 
 Control loop, one short pulse at a time (the truck turns on the spot):
   1. wait until the truck has stopped, take a steady pose (median of frames)
-  2. close enough to the target -> done
+  2. close enough to the current point -> next point (or done after the last)
   3. heading error large -> turn on the spot (left/right pulse sized from the
      measured turn rates)
      else -> drive forward (pulse sized from the distance)
@@ -15,11 +16,19 @@ Safety: targets are clamped to the box area (limits from calibrate.py), every
 pulse is checked against the box before it is sent, and the truck is stopped
 ("n") if the marker is lost, on Space, on quit and on any error.
 
+Points along the way only need to be passed within WAYPOINT_PX; the last one
+is reached within ARRIVE_PX.
+
 Usage:
     .venv\\Scripts\\python.exe tools\\drive_to.py
-        left click = drive there, Space = stop, q / Esc = quit
-    .venv\\Scripts\\python.exe tools\\drive_to.py --target 500,300 --headless
-        drive to one point without a window, then exit (for tests)
+        left click   add a point to the path (the truck starts if it is waiting)
+        right click  clear the path and stop
+        Backspace    remove the last point not yet reached
+        l            loop: after the last point, start again from the first
+        Space        stop (pause);  Enter = go on
+        q / Esc      quit
+    .venv\\Scripts\\python.exe tools\\drive_to.py --path "400,250 700,380 500,300" --headless
+        drive one path without a window, then exit (for tests)
 """
 import argparse
 import math
@@ -35,6 +44,7 @@ from pulse_model import PulseModel
 MAX_SPEED = 1.3        # px per ms: worst case for the box check (200 ms -> 240 px measured max)
 
 ARRIVE_PX = 25         # done when the marker centre is this close (~1.7 cm)
+WAYPOINT_PX = 40       # points along the way: passing this close is enough
 ALIGN_DEG = 15         # turn first if the heading error is larger than this...
 ALIGN_FAR_DEG = 25     # ...or this, when the target is far (>200 px): small errors fix themselves
 REVERSE_DEG = 135      # target behind (error above this): reverse instead
@@ -96,23 +106,57 @@ class Controller:
     def __init__(self, link, model, log=print):
         self.link, self.model, self.log = link, model, log
         self.last = None             # (cmd, ms, pose before) of the pulse in flight
-        self.target = None
+        self.path = []               # points (x, y), in driving order
+        self.index = 0               # the point being driven to
+        self.loop = False
         self.state = "idle"          # idle | settle | measure | done
         self.until = 0.0
         self.samples = []
-        self.steps = 0
-        self.status = "click a point"
+        self.steps = 0               # pulses on the current leg
+        self.status = "click points to make a path"
 
-    def set_target(self, x, y):
-        self.target = clamp_target(x, y)
-        self.state, self.until, self.samples, self.steps = "settle", 0.0, [], 0
-        self.last = None
-        self.status = f"target {self.target[0]:.0f},{self.target[1]:.0f}"
+    @property
+    def target(self):
+        if self.state in ("settle", "measure") and self.index < len(self.path):
+            return self.path[self.index]
+        return None
+
+    def _start(self):
+        self.state, self.until, self.samples, self.steps, self.last = "settle", 0.0, [], 0, None
+        tx, ty = self.path[self.index]
+        self.status = f"to point {self.index + 1}/{len(self.path)} ({tx:.0f},{ty:.0f})"
         self.log(self.status)
+
+    def add_point(self, x, y):
+        self.path.append(clamp_target(x, y))
+        if self.state == "done":             # finished: go on to the new point
+            self.index = len(self.path) - 1
+        if self.state in ("idle", "done") and self.index < len(self.path):
+            self._start()
+
+    def remove_last(self):
+        if len(self.path) > self.index + 1:  # never the point being driven to
+            self.path.pop()
+            self.log(f"removed the last point ({len(self.path)} left)")
+
+    def resume(self):
+        if self.state == "idle" and self.index < len(self.path):
+            self._start()
+
+    def clear(self):
+        self.cancel("path cleared")
+        self.path, self.index = [], 0
+
+    def toggle_loop(self):
+        self.loop = not self.loop
+        self.log(f"loop {'on' if self.loop else 'off'}")
+        if self.loop and self.state == "done" and self.path:
+            self.index = 0
+            self._start()
 
     def cancel(self, why="stopped"):
         self.link.stop()
-        self.target, self.state, self.status = None, "idle", why
+        self.state, self.status = "idle", why
         self.last = None
         self.log(why)
 
@@ -149,7 +193,10 @@ class Controller:
             along = (p[0] - x0) * math.cos(t) - (p[1] - y0) * math.sin(t)
             got = along if cmd == "fwd" else -along
             r = self.model.learn_drive(cmd, ms, got)
-            if r:
+            if r and r[0] == "outlier":
+                self.log(f"      OUTLIER {cmd} {ms} ms: expected {r[1]:.0f} px, got {got:.0f} "
+                         f"(late stop over Bluetooth?) - not learned")
+            elif r:
                 self.log(f"      learned {cmd} {ms} ms: expected {r[0]:.0f} px, got {got:.0f}, now {r[1]:.0f}")
         else:
             turned = wrap(p[2] - h0)
@@ -161,12 +208,23 @@ class Controller:
     def step(self, p):
         self.learn(p)
         x, y, h = p
-        tx, ty = self.target
+        tx, ty = self.path[self.index]
         dist = math.hypot(tx - x, ty - y)
-        if dist <= ARRIVE_PX:
-            self.state, self.status = "done", f"arrived ({dist:.0f} px off) in {self.steps} steps"
-            self.log(self.status)
-            return
+        last = self.index == len(self.path) - 1 and not self.loop
+        if dist <= (ARRIVE_PX if last else WAYPOINT_PX):
+            self.log(f"  reached point {self.index + 1}/{len(self.path)} "
+                     f"({dist:.0f} px off, {self.steps} steps)")
+            self.index += 1
+            if self.index >= len(self.path):
+                if not self.loop:
+                    self.state, self.status = "done", f"path done: {len(self.path)} points"
+                    self.log(self.status)
+                    return
+                self.index = 0
+            self.steps = 0
+            tx, ty = self.path[self.index]
+            self.status = f"to point {self.index + 1}/{len(self.path)} ({tx:.0f},{ty:.0f})"
+            return self.step(p)              # same pose, next point
         self.steps += 1
         if self.steps > MAX_STEPS:
             self.cancel(f"gave up after {MAX_STEPS} steps ({dist:.0f} px off)")
@@ -189,7 +247,7 @@ class Controller:
         if abs(err) > limit and miss > ARRIVE_PX * 0.8:
             cmd = "left" if err > 0 else "right"
             ms = self.model.turn_ms(cmd, err)
-            what = f"turn {cmd} {ms} ms (error {err:+.0f} deg)"
+            what = f"{self.index + 1}/{len(self.path)}: turn {cmd} {ms} ms (error {err:+.0f} deg)"
         else:
             cmd = direction
             # the along-heading distance is what a straight pulse can cover
@@ -211,7 +269,7 @@ class Controller:
                     return
                 ms = self.model.drive_options(cmd, 0, 0)[-1]
             expect = self.model.travel[cmd][ms]
-            what = f"{cmd} {ms} ms ({dist:.0f} px to go, expect {expect:.0f})"
+            what = f"{self.index + 1}/{len(self.path)}: {cmd} {ms} ms ({dist:.0f} px to go, expect {expect:.0f})"
 
         self.link.send(cmd, ms)
         self.last = (cmd, ms, p)
@@ -234,14 +292,25 @@ def draw(frame, ctl, pose, corners):
     cv2.rectangle(frame, (X_MIN, Y_MIN), (X_MAX, Y_MAX), (120, 120, 120), 1)
     if corners is not None:
         track.draw(frame, {0: (corners, pose[:2], pose[2])}, 0, 0)
+    pts = [(int(x), int(y)) for x, y in ctl.path]
+    for i, pt in enumerate(pts):
+        done = i < ctl.index and not (ctl.loop and ctl.state != "done")
+        colour = (110, 110, 110) if done else (0, 255, 255)
+        if i:
+            cv2.line(frame, pts[i - 1], pt, colour, 1)
+        cv2.drawMarker(frame, pt, colour, cv2.MARKER_CROSS, 18, 2)
+        cv2.putText(frame, str(i + 1), (pt[0] + 8, pt[1] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, colour, 1)
+    if ctl.loop and len(pts) > 1:
+        cv2.line(frame, pts[-1], pts[0], (0, 160, 160), 1)
     if ctl.target is not None:
         tx, ty = int(ctl.target[0]), int(ctl.target[1])
-        cv2.drawMarker(frame, (tx, ty), (0, 255, 255), cv2.MARKER_CROSS, 24, 2)
-        cv2.circle(frame, (tx, ty), ARRIVE_PX, (0, 255, 255), 1)
+        last = ctl.index == len(ctl.path) - 1 and not ctl.loop
+        cv2.circle(frame, (tx, ty), ARRIVE_PX if last else WAYPOINT_PX, (0, 255, 255), 1)
         if pose is not None:
-            cv2.line(frame, (int(pose[0]), int(pose[1])), (tx, ty), (0, 255, 255), 1)
+            cv2.line(frame, (int(pose[0]), int(pose[1])), (tx, ty), (0, 200, 255), 2)
     cv2.rectangle(frame, (0, 0), (frame.shape[1], 34), (0, 0, 0), -1)
-    cv2.putText(frame, ctl.status, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 0), 2)
+    cv2.putText(frame, ctl.status + ("   [loop]" if ctl.loop else ""), (10, 24),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 0), 2)
     return frame
 
 
@@ -249,11 +318,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", default="COM6")
     ap.add_argument("--exposure", type=int, default=-8)
-    ap.add_argument("--target", help="x,y in image pixels: drive there at start")
-    ap.add_argument("--headless", action="store_true", help="no window (needs --target)")
+    ap.add_argument("--path", "--target", dest="path",
+                    help='points "x,y x,y ..." in image pixels: drive them at start')
+    ap.add_argument("--headless", action="store_true", help="no window (needs --path)")
     a = ap.parse_args()
-    if a.headless and not a.target:
-        raise SystemExit("--headless needs --target")
+    if a.headless and not a.path:
+        raise SystemExit("--headless needs --path")
 
     cap = track.open_camera(0, 1280, 720, exposure=a.exposure)
     det = track.make_detector()
@@ -261,13 +331,20 @@ def main():
     model = PulseModel.load()
     print("pulse model at start:\n" + model.summary())
     ctl = Controller(link, model)
-    win = "drive_to (click = go, Space = stop, q = quit)"
+    win = "drive_to (click = add point, right click = clear, l = loop, Space = stop, q = quit)"
     if not a.headless:
+        def on_mouse(ev, x, y, *_):
+            if ev == cv2.EVENT_LBUTTONDOWN:
+                ctl.add_point(x, y)
+            elif ev == cv2.EVENT_RBUTTONDOWN:
+                ctl.clear()
         cv2.namedWindow(win)
-        cv2.setMouseCallback(win, lambda ev, x, y, *_: ev == cv2.EVENT_LBUTTONDOWN and ctl.set_target(x, y))
-    if a.target:
-        tx, ty = (float(v) for v in a.target.split(","))
-        ctl.set_target(tx, ty)
+        cv2.setMouseCallback(win, on_mouse)
+    if a.path:
+        for pt in a.path.replace(";", " ").split():
+            x, y = (float(v) for v in pt.split(","))
+            ctl.path.append(clamp_target(x, y))
+        ctl.resume()
 
     try:
         while True:
@@ -289,6 +366,12 @@ def main():
                 break
             if key == ord(" "):
                 ctl.cancel()
+            elif key in (13, 10):
+                ctl.resume()
+            elif key == 8:
+                ctl.remove_last()
+            elif key == ord("l"):
+                ctl.toggle_loop()
     finally:
         link.close()
         model.save()

@@ -25,7 +25,8 @@ START_TURN = {"left": 0.080, "right": 0.060}      # deg per ms
 
 ALPHA = 0.35          # weight of a new measurement on its own entry
 SHARE = 0.15          # how much a measured ratio moves the other entries
-MIN_TURN_MS, MAX_TURN_MS = 60, 400
+OUTLIER_FACTOR = 2.5  # a pulse that goes this much further than expected is not learned
+MIN_TURN_MS, MAX_TURN_MS = 60, 800   # turning on the spot barely moves the truck
 
 
 class PulseModel:
@@ -35,6 +36,7 @@ class PulseModel:
         self.count = {d: {ms: 0 for ms in DRIVE_MS} for d in ("fwd", "back")}
         self.turn = dict(START_TURN)
         self.turn_count = {"left": 0, "right": 0}
+        self.outliers = 0             # this run only
 
     # ---- choosing pulses -------------------------------------------------
     def drive_options(self, direction, dist, tolerance):
@@ -61,6 +63,11 @@ class PulseModel:
             return None
         t, d = self.travel[direction], self.dev[direction]
         before = t[ms]
+        if observed > OUTLIER_FACTOR * before + 30:
+            # e.g. 80 ms expected 34 px, went 177: neutral probably arrived late
+            # over Bluetooth. Not something the pulse length explains.
+            self.outliers += 1
+            return "outlier", before
         ratio = min(2.0, max(0.5, observed / before))
         d[ms] += ALPHA * (abs(observed - before) - d[ms])
         t[ms] += ALPHA * (observed - before)
