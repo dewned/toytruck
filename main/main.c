@@ -11,7 +11,15 @@
 //   rotleft rotright [ms]      excavator: rotate (default 500 ms)
 //   n                          neutral (stop)
 //   frame a b c                send any payload (see protocol below)
+//   wnr                        toggle write-without-response (test)
 //   meter / target / dc / reset / help
+//
+// Pulse timing: the toy starts moving when the command arrives, but the next
+// write (the neutral) can only go out after the toy has acknowledged the
+// previous one. So the hold time is counted from that acknowledgement, not
+// from queueing the command, and a short connection interval is requested so
+// acknowledgements come back quickly. Each timed command ends with a line
+// "pulse <ms>: ack <a> ms, ran <r> ms" (ran = drive ack to neutral ack).
 //
 // Protocol (decoded from the HiGoGo app, verified on both toys):
 //   5A 6B 02 00 04 | 02 b6 b7 b8 | checksum = sum of all previous bytes (low 8 bits)
@@ -30,6 +38,7 @@
 #include <stdlib.h>
 #include <ctype.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
@@ -53,6 +62,15 @@ static const ble_uuid16_t WRITE_UUID  = BLE_UUID16_INIT(0xFFF2);
 
 #define LINK_RECOVER_MS     30000   // restart the scan after this long without a working link
 #define WRITE_TIMEOUT_MS    2000
+#define ACK_GRACE_MS        500     // neutral anyway if a timed command is not acknowledged by then
+
+// Requested connection: 7.5-15 ms interval (default would be 30-50 ms), no
+// peripheral latency, 4 s supervision timeout (the link is weak).
+static const struct ble_gap_conn_params conn_params = {
+    .scan_itvl = 0x10, .scan_window = 0x10,
+    .itvl_min = 6, .itvl_max = 12,          // units of 1.25 ms
+    .latency = 0, .supervision_timeout = 400,  // units of 10 ms
+};
 
 // ------------------------------------------------------------------ state
 static uint8_t own_addr_type;
@@ -65,6 +83,10 @@ static volatile bool meter;             // "meter": print signal strength, don't
 static volatile TickType_t link_progress;
 static volatile TickType_t release_at;  // when to send neutral after a timed command (0 = never)
 static int writes_pending;              // writes not yet acknowledged by the toy
+static volatile bool no_rsp;            // "wnr": use write-without-response
+// Timed pulse bookkeeping, for the "pulse" report line.
+static volatile int pulse_hold;         // hold of the last acknowledged timed command
+static volatile TickType_t pulse_sent, pulse_ack;
 
 static void start_scan(void);
 static int gap_event(struct ble_gap_event *ev, void *arg);
@@ -94,8 +116,25 @@ static const ctrl_t controls[] = {
 #define NCONTROLS (int)(sizeof(controls) / sizeof(controls[0]))
 
 // ------------------------------------------------------------------ writing to the toy
+// What a write is, passed to on_write: hold ms (> 0) for a timed command,
+// TAG_END for the neutral that ends one, 0 for anything else.
+#define TAG_END     (-1)
+
 static int on_write(uint16_t c, const struct ble_gatt_error *err, struct ble_gatt_attr *attr, void *arg)
 {
+    TickType_t now = xTaskGetTickCount();
+    int tag = (int)(intptr_t)arg;
+    if (tag > 0) {
+        // Count the hold from here: the toy has the command and is moving.
+        pulse_hold = tag;
+        pulse_ack = now;
+        TickType_t t = now + pdMS_TO_TICKS(tag);
+        release_at = t ? t : 1;
+    } else if (tag == TAG_END && pulse_hold > 0) {
+        printf("  pulse %d: ack %d ms, ran %d ms\n", pulse_hold,
+               (int)pdTICKS_TO_MS(pulse_ack - pulse_sent), (int)pdTICKS_TO_MS(now - pulse_ack));
+        pulse_hold = 0;
+    }
     if (__atomic_load_n(&writes_pending, __ATOMIC_SEQ_CST) > 0) {
         __atomic_sub_fetch(&writes_pending, 1, __ATOMIC_SEQ_CST);
     }
@@ -106,15 +145,15 @@ static int on_write(uint16_t c, const struct ble_gatt_error *err, struct ble_gat
 }
 
 // Queues one write; returns 0, a NimBLE error, or -1 when not connected.
-static int write_rc(const uint8_t *d, int n)
+static int write_rc(const uint8_t *d, int n, int tag)
 {
     if (!ready || conn == BLE_HS_CONN_HANDLE_NONE) {
         return -1;
     }
-    if (write_props & BLE_GATT_CHR_PROP_WRITE_NO_RSP) {
+    if (no_rsp || !(write_props & BLE_GATT_CHR_PROP_WRITE)) {
         return ble_gattc_write_no_rsp_flat(conn, h_write, d, (uint16_t)n);
     }
-    int rc = ble_gattc_write_flat(conn, h_write, d, (uint16_t)n, on_write, NULL);
+    int rc = ble_gattc_write_flat(conn, h_write, d, (uint16_t)n, on_write, (void *)(intptr_t)tag);
     if (rc == 0) {
         __atomic_add_fetch(&writes_pending, 1, __ATOMIC_SEQ_CST);
     }
@@ -123,15 +162,26 @@ static int write_rc(const uint8_t *d, int n)
 
 // Waits until the toy has acknowledged the previous write, so none are dropped.
 // Call from the console / control tasks only, never from the BLE host task.
-static bool write_wait(const uint8_t *d, int n)
+// A new command replaces a running pulse: its neutral timer is cleared when
+// the command is queued (not before, so a failed write keeps the old timer).
+static bool write_wait(const uint8_t *d, int n, int tag)
 {
     TickType_t end = xTaskGetTickCount() + pdMS_TO_TICKS(WRITE_TIMEOUT_MS);
     while ((int32_t)(xTaskGetTickCount() - end) < 0) {
         if (!ready) {
             return false;
         }
-        if (__atomic_load_n(&writes_pending, __ATOMIC_SEQ_CST) == 0 && write_rc(d, n) == 0) {
-            return true;
+        if (__atomic_load_n(&writes_pending, __ATOMIC_SEQ_CST) == 0) {
+            TickType_t old = release_at;
+            release_at = 0;
+            if (tag > 0) {
+                pulse_hold = 0;
+                pulse_sent = xTaskGetTickCount();
+            }
+            if (write_rc(d, n, tag) == 0) {
+                return true;
+            }
+            if (release_at == 0) release_at = old;
         }
         vTaskDelay(pdMS_TO_TICKS(5));
     }
@@ -139,20 +189,24 @@ static bool write_wait(const uint8_t *d, int n)
     return false;
 }
 
-// Sends 5A 6B 02 00 04 02 b6 b7 b8 + checksum. hold_ms > 0: neutral that much later.
-static bool send_ctrl(uint8_t b6, uint8_t b7, uint8_t b8, int hold_ms, bool print)
+// Sends 5A 6B 02 00 04 02 b6 b7 b8 + checksum. hold_ms > 0: neutral that much
+// after the toy acknowledges it. end_pulse: this neutral ends a timed command.
+static bool send_frame(uint8_t b6, uint8_t b7, uint8_t b8, int hold_ms, bool end_pulse, bool print)
 {
     uint8_t f[10] = { 0x5A, 0x6B, 0x02, 0x00, 0x04, 0x02, b6, b7, b8, 0 };
     for (int i = 0; i < 9; i++) f[9] += f[i];
-    if (!write_wait(f, sizeof(f))) {
+    int tag = hold_ms > 0 ? hold_ms : end_pulse ? TAG_END : 0;
+    if (!write_wait(f, sizeof(f), tag)) {
         if (!ready) printf("  not connected to a toy yet\n");
         return false;
     }
-    if (hold_ms > 0) {
-        TickType_t t = xTaskGetTickCount() + pdMS_TO_TICKS(hold_ms);
-        release_at = t ? t : 1;
-    } else {
-        release_at = 0;
+    if (hold_ms > 0 && release_at == 0) {
+        // Without an acknowledgement (write-without-response) count from now;
+        // otherwise this is only the fallback in case the ack never comes.
+        // (The ack may have arrived meanwhile and set release_at: then keep it.)
+        int wait = (no_rsp || !(write_props & BLE_GATT_CHR_PROP_WRITE)) ? hold_ms : hold_ms + ACK_GRACE_MS;
+        TickType_t t = xTaskGetTickCount() + pdMS_TO_TICKS(wait);
+        if (release_at == 0) release_at = t ? t : 1;
     }
     if (print) {
         printf("  sent");
@@ -161,6 +215,11 @@ static bool send_ctrl(uint8_t b6, uint8_t b7, uint8_t b8, int hold_ms, bool prin
         printf("\n");
     }
     return true;
+}
+
+static bool send_ctrl(uint8_t b6, uint8_t b7, uint8_t b8, int hold_ms, bool print)
+{
+    return send_frame(b6, b7, b8, hold_ms, false, print);
 }
 
 static void send_neutral(bool print)
@@ -268,6 +327,7 @@ static void reset_link_state(void)
     conn = BLE_HS_CONN_HANDLE_NONE;
     ready = false;
     release_at = 0;
+    pulse_hold = 0;
     svc_start = svc_end = h_notify = h_write = h_cccd = 0;
     write_props = 0;
     __atomic_store_n(&writes_pending, 0, __ATOMIC_SEQ_CST);
@@ -278,6 +338,15 @@ static bool name_matches(const struct ble_hs_adv_fields *f)
 {
     size_t n = strlen(name_prefix);
     return f->name && f->name_len >= n && memcmp(f->name, name_prefix, n) == 0;
+}
+
+static void log_conn_params(uint16_t c, const char *what)
+{
+    struct ble_gap_conn_desc d;
+    if (ble_gap_conn_find(c, &d) == 0) {
+        ESP_LOGI(TAG, "%s: interval %.2f ms, latency %d, timeout %d ms", what,
+                 d.conn_itvl * 1.25, d.conn_latency, d.supervision_timeout * 10);
+    }
 }
 
 static int gap_event(struct ble_gap_event *ev, void *arg)
@@ -305,7 +374,7 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
         ESP_LOGI(TAG, "found %.*s, RSSI %d dBm - connecting", f.name_len, (const char *)f.name, ev->disc.rssi);
         connecting = true;
         ble_gap_disc_cancel();
-        if (ble_gap_connect(own_addr_type, &ev->disc.addr, 10000, NULL, gap_event, NULL) != 0) {
+        if (ble_gap_connect(own_addr_type, &ev->disc.addr, 10000, &conn_params, gap_event, NULL) != 0) {
             connecting = false;
             start_scan();
         }
@@ -322,6 +391,7 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
         reset_link_state();
         conn = ev->connect.conn_handle;
         link_progress = xTaskGetTickCount();
+        log_conn_params(conn, "connected");
         if (ble_gattc_exchange_mtu(conn, on_mtu, NULL) != 0) {
             ble_gattc_disc_svc_by_uuid(conn, &SVC_UUID.u, on_svc, NULL);
         }
@@ -340,6 +410,28 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
         printf("  toy says:");
         for (int i = 0; i < n; i++) printf(" %02X", buf[i]);
         printf("\n");
+        return 0;
+    }
+
+    case BLE_GAP_EVENT_CONN_UPDATE:
+        log_conn_params(ev->conn_update.conn_handle, "connection updated");
+        return 0;
+
+    case BLE_GAP_EVENT_L2CAP_UPDATE_REQ:
+    case BLE_GAP_EVENT_CONN_UPDATE_REQ: {
+        // The toy asks for other parameters; keep the interval short if it allows that.
+        const struct ble_gap_upd_params *peer = ev->conn_update_req.peer_params;
+        struct ble_gap_upd_params *self = ev->conn_update_req.self_params;
+        ESP_LOGI(TAG, "toy asks for interval %.2f-%.2f ms, latency %d",
+                 peer->itvl_min * 1.25, peer->itvl_max * 1.25, peer->latency);
+        if (self) {
+            *self = *peer;
+            if (self->itvl_min < conn_params.itvl_min) self->itvl_min = conn_params.itvl_min;
+            if (self->itvl_max > conn_params.itvl_max && self->itvl_min <= conn_params.itvl_max) {
+                self->itvl_max = conn_params.itvl_max;
+            }
+            self->latency = 0;
+        }
         return 0;
     }
 
@@ -408,7 +500,7 @@ static void control_task(void *param)
 
         TickType_t rel = release_at;
         if (rel && (int32_t)(now - rel) >= 0) {
-            send_neutral(false);
+            send_frame(0x01, 0x00, 0x00, 0, true, false);
         }
 
         if (ready || meter) {
@@ -436,6 +528,7 @@ static void print_help(void)
            "  rotleft rotright [ms]      excavator rotate (default 500 ms)\n"
            "  n                          neutral (stop)\n"
            "  frame a b c                send payload bytes a b c (hex)\n"
+           "  wnr                        toggle write-without-response (test)\n"
            "  meter                      signal strength of nearby toys (no connection); again = connect\n"
            "  target <prefix>            connect to toys whose name starts with this (default GP7WCAR)\n"
            "  dc                         disconnect (then reconnects)\n"
@@ -470,6 +563,9 @@ static void handle_line(char *line)
             return;
         }
         send_ctrl((uint8_t)a, (uint8_t)b, (uint8_t)c, 0, true);
+    } else if (!strcmp(word, "wnr")) {
+        no_rsp = !no_rsp;
+        printf("  write-without-response %s\n", no_rsp ? "ON" : "OFF");
     } else if (!strcmp(word, "meter")) {
         meter = !meter;
         if (meter) {

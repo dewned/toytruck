@@ -18,10 +18,10 @@ import os
 PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pulse_model.json")
 
 DRIVE_MS = [60, 80, 100, 130, 160, 200]
-# Starting values: calibrate.py (100 ms ~60 px, 200 ms ~200 px); 60/80/130/160
-# interpolated, so they are guesses until learned.
-START_TRAVEL = {60: 25, 80: 40, 100: 60, 130: 95, 160: 140, 200: 200}
-START_TURN = {"left": 0.080, "right": 0.060}      # deg per ms
+# Starting values: calibrate.py after the motor speed change (100 ms ~70 px,
+# 200 ms ~130 px); 80/130/160 interpolated, so they are guesses until learned.
+START_TRAVEL = {60: 40, 80: 55, 100: 70, 130: 85, 160: 100, 200: 130}   # px, calibrated 2026-12-18
+START_TURN = {"left": 0.095, "right": 0.100}      # deg per ms
 
 ALPHA = 0.35          # weight of a new measurement on its own entry
 SHARE = 0.15          # how much a measured ratio moves the other entries
