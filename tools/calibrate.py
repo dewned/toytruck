@@ -30,24 +30,27 @@ import track
 # minus half a truck length). Check with a snapshot if the box moves.
 X_MIN, X_MAX = 90, 850
 Y_MIN, Y_MAX = 110, 490
-MAX_SPEED = 0.8       # px per ms, upper bound before a command has been measured
-                      # (measured: fwd 200 ms moves ~130 px including coasting)
+MAX_SPEED = 2.5       # px per ms, upper bound before a command has been measured
+                      # (after the motor speed change fwd 250 ms moved ~600 px)
 
 # (name, console command or raw frame bits, duration ms); short ones first, so
 # longer ones can use the movement measured for the short ones.
 TRIALS = (
     [("left", "left", 150), ("right", "right", 150)] +
-    [(c, c, d) for d in (100, 200) for c in ("fwd", "back")] +
+    [(c, c, d) for d in (60, 100, 150, 200) for c in ("fwd", "back")] +
     [("left", "left", 300), ("right", "right", 300)] +
     [("fwd+left", "01 05 00", 150), ("fwd+right", "01 09 00", 150),
      ("back+left", "01 06 00", 150), ("back+right", "01 0A 00", 150)] +
-    [(c, c, 300) for c in ("fwd", "back")] +
     [("left", "left", 600), ("right", "right", 600)] +
     [("fwd+left", "01 05 00", 300), ("fwd+right", "01 09 00", 300),
      ("back+left", "01 06 00", 300), ("back+right", "01 0A 00", 300)] +
-    [(c, c, 500) for c in ("fwd", "back")]
+    [(c, c, 300) for c in ("fwd", "back")]
 )
-REPEATS = 2
+REPEATS = 3
+# Worst-case speed before a command has been measured. Turns on the spot move
+# the truck less than 2 cm, curves a few cm.
+START_SPEED = {"left": 0.15, "right": 0.15, "fwd+left": 0.4, "fwd+right": 0.4,
+               "back+left": 0.4, "back+right": 0.4}
 STRAIGHT = {"fwd": 1, "back": -1}
 
 
@@ -119,7 +122,7 @@ def inside(x, y, margin):
 def safe(p, name, ms, speed):
     """fwd/back: the end point along the heading (plus 20 % sideways) must be
     inside. Other commands: a circle of the worst-case travel must be inside."""
-    reach = speed.get(name, MAX_SPEED) * ms
+    reach = speed.get(name, START_SPEED.get(name, MAX_SPEED)) * ms
     if name in STRAIGHT:
         t = math.radians(p[2])
         sgn = STRAIGHT[name]
@@ -128,7 +131,7 @@ def safe(p, name, ms, speed):
     return inside(p[0], p[1], reach)
 
 
-def recentre(truck, cam, p):
+def recentre(truck, cam, p, speed):
     """Drive fwd or back toward the point of the heading line nearest the
     middle. Returns False if that would not help (truck points past the middle)."""
     cx, cy = (X_MIN + X_MAX) / 2, (Y_MIN + Y_MAX) / 2
@@ -136,9 +139,28 @@ def recentre(truck, cam, p):
     toward = (cx - p[0]) * hx + (cy - p[1]) * hy        # px along the heading
     if abs(toward) < 40:
         return False
-    ms = int(min(300, max(100, abs(toward) / 0.65)) // 50 * 50)
     cmd = "fwd" if toward > 0 else "back"
+    # aim for about half the way with the worst-case speed, so it never overshoots
+    v = speed.get(cmd, MAX_SPEED)
+    ms = int(min(300, max(60, 0.5 * abs(toward) / v)) // 10 * 10)
     print(f"    recentre: {cmd} {ms} (at {p[0]:.0f},{p[1]:.0f} heading {p[2]:.0f})")
+    truck.send(cmd, ms)
+    cam.settle()
+    return True
+
+
+def align(truck, cam, p):
+    """Turn on the spot until the heading is along the box's long side (the
+    image x axis), so straight trials have the most room. Returns False if
+    already aligned."""
+    err = (-p[2] + 180) % 360 - 180            # to 0 deg
+    if abs(err) > 90:
+        err = (180 - p[2] + 180) % 360 - 180   # to 180 deg
+    if abs(err) < 15:
+        return False
+    cmd, rate = ("left", 0.08) if err > 0 else ("right", 0.06)
+    ms = int(min(600, max(100, 0.8 * abs(err) / rate)) // 10 * 10)
+    print(f"    align: {cmd} {ms} (heading {p[2]:.0f})")
     truck.send(cmd, ms)
     cam.settle()
     return True
@@ -172,10 +194,12 @@ def main():
         for rep in range(REPEATS):
             for name, cmd, ms in TRIALS:
                 p0 = cam.pose()
-                for _ in range(3):
+                for _ in range(8):
                     if p0 is None or safe(p0, name, ms, speed):
                         break
-                    if not recentre(truck, cam, p0):
+                    if name in STRAIGHT and align(truck, cam, p0):
+                        pass
+                    elif not recentre(truck, cam, p0, speed) and not align(truck, cam, p0):
                         break
                     p0 = cam.pose()
                 if p0 is None:
